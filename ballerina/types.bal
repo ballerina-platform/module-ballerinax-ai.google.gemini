@@ -330,8 +330,6 @@ type GenerationConfig record {|
     # still required. Mutually exclusive with `responseSchema` — Gemini rejects requests
     # that set both.
     map<json> responseJsonSchema?;
-    # Reasoning configuration for thinking models
-    ThinkingConfig thinkingConfig?;
 |};
 
 # A single safety category/threshold pairing.
