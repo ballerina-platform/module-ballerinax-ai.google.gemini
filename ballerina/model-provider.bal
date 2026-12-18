@@ -238,8 +238,11 @@ public isolated distinct client class ModelProvider {
         // Only the streaming chat surfaces reasoning, through `ai:ChatMessageChunk.reasoning`,
         // so only it asks Gemini to return thought parts. Every supported model thinks, so
         // the flag is always accepted; without it the model reasons but sends no thoughts.
+        // Merged into any configured thinkingConfig so a configured thinkingLevel is kept.
         GenerationConfig generationConfig = request.generationConfig ?: {};
-        generationConfig.thinkingConfig = {includeThoughts: true};
+        ThinkingConfig thinkingConfig = generationConfig.thinkingConfig ?: {};
+        thinkingConfig.includeThoughts = true;
+        generationConfig.thinkingConfig = thinkingConfig;
         request.generationConfig = generationConfig;
         if tools.length() > 0 {
             span.addTools(tools);
@@ -288,6 +291,10 @@ public isolated distinct client class ModelProvider {
         decimal? temperature = self.temperature;
         if temperature is decimal {
             generationConfig.temperature = temperature;
+        }
+        THINKING_LEVEL? thinkingLevel = self.thinkingLevel;
+        if thinkingLevel is THINKING_LEVEL {
+            generationConfig.thinkingConfig = {thinkingLevel};
         }
         GenerateContentRequest request = {contents, generationConfig};
 
@@ -378,7 +385,7 @@ public isolated distinct client class ModelProvider {
     # + return - A stream of normalized chunks, or an `ai:Error` if the call could not be opened
     private isolated function openChunkStream(GenerateContentRequest request, observe:LlmSpan span)
             returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
-        map<string|string[]> headers = {[API_KEY_HEADER]: self.apiKey};
+        map<string|string[]> headers = self.authProvider.getHeaders();
         // `alt=sse` is required. Without it `:streamGenerateContent` returns the chunks as a
         // single incrementally-written JSON array rather than as Server-Sent Events, and
         // `getSseEventStream` would have nothing to parse.
