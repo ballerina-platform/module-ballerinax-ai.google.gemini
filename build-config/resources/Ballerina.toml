@@ -9,12 +9,12 @@ org = "ballerinax"
 repository = "https://github.com/ballerina-platform/module-ballerinax-ai.google.gemini"
 version = "@toml.version@"
 
-# `ballerina/ai` 1.19.0 is the first release whose `ai:ModelProvider` has `chatAsStream` and
+# `ballerina/ai` 1.20.0 is the first release whose `ai:ModelProvider` has `chatAsStream` and
 # `generateAsStream`, so it is the minimum version this connector builds against.
 [[dependency]]
 org = "ballerina"
 name = "ai"
-version = "1.19.0"
+version = "1.20.0"
 
 [platform.java21]
 graalvmCompatible = true

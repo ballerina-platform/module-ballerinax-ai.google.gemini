@@ -15,7 +15,7 @@ This file documents all significant changes made to the Ballerina `ai.google.gem
 - A warning logged when `temperature` is set on `GEMINI_3_8_FLASH` or `GEMINI_4_ARGON`, which
   deprecate it in favour of `thinkingLevel`.
 - Streaming support, implementing the `chatAsStream` and `generateAsStream` methods that
-  `ai:ModelProvider` requires from `ballerina/ai` 1.19.0.
+  `ai:ModelProvider` requires from `ballerina/ai` 1.20.0.
   - `chatAsStream` streams `ai:ChatMessageChunk` values over Gemini's
     `:streamGenerateContent?alt=sse` endpoint: answer text, reasoning, tool calls and a final
     chunk carrying the finish reason.
