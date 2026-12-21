@@ -714,7 +714,9 @@ isolated function closeSpan(observe:LlmSpan span, error? err = ()) {
 # for the caller (a role-only echo, a usage-only frame) are skipped.
 #
 # Gemini sends no end-of-stream sentinel (there is no OpenAI-style `[DONE]`); the stream
-# simply ends, so exhaustion of the underlying SSE stream is the only termination signal.
+# simply ends. The chunk carrying a `finishReason` is what marks the answer complete: if the
+# SSE stream ends before one arrives, the connection dropped mid-answer, and the stream ends
+# with an `ai:LlmConnectionError` so that a truncated answer is never taken as complete.
 class GeminiChunkIterator {
     private stream<http:SseEvent, error?> sseStream;
     // Cross-chunk state: the running tool-call index. Gemini assigns none of its own, while
@@ -722,6 +724,9 @@ class GeminiChunkIterator {
     private StreamState streamState = {};
     // Set once the stream has ended, whether by exhaustion, failure or an explicit `close`.
     private boolean done = false;
+    // Set once a chunk carrying a finish reason arrives, that is, once the model has
+    // signalled that its answer is complete.
+    private boolean completed = false;
     // The span opened by `chatAsStream`/`generateAsStream`. A streamed call finishes long
     // after the method that started it has returned, so the span can only be closed from
     // here.
@@ -742,13 +747,10 @@ class GeminiChunkIterator {
         while true {
             record {|http:SseEvent value;|}|error? event = self.sseStream.next();
             if event is () {
-                if !self.markDone() {
-                    closeSpan(self.span);
-                }
-                return ();
+                return self.endOfTransport();
             }
             if event is error {
-                return self.endWithError(error ai:LlmConnectionError("Error while reading the model stream", event));
+                return self.readFailure(event);
             }
             string? data = event.value.data;
             if data is () {
@@ -794,6 +796,10 @@ class GeminiChunkIterator {
                 continue;
             }
             Candidate candidate = candidates[0];
+            string? finishReason = candidate.finishReason;
+            if finishReason is string && finishReason.length() > 0 {
+                self.markCompleted();
+            }
             self.recordChunkTelemetry(wireChunk, candidate);
             [ai:ChatMessageChunk, StreamState] [chunk, nextState] =
                 toAiChunk(wireChunk, candidate, self.currentState());
@@ -819,6 +825,49 @@ class GeminiChunkIterator {
             return error ai:Error("Error while closing the model stream", result);
         }
         return ();
+    }
+
+    // The SSE stream ended. That is a clean finish only once the model has signalled the end
+    // of its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
+    private isolated function endOfTransport() returns ai:Error? {
+        if !self.isCompleted() {
+            return self.endWithError(error ai:LlmConnectionError(
+                    "Model stream ended before the response was complete"));
+        }
+        if !self.markDone() {
+            closeSpan(self.span);
+        }
+        return ();
+    }
+
+    // A read failure after the model signalled completion loses nothing the caller needs, so
+    // it is logged and the stream ends normally; before that point it fails the stream.
+    private isolated function readFailure(error cause) returns ai:Error? {
+        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
+        if !self.isCompleted() {
+            return self.endWithError(err);
+        }
+        log:printWarn("Failed to read the end of a completed model stream", err);
+        if !self.markDone() {
+            closeSpan(self.span);
+            error? closeResult = self.sseStream.close();
+            if closeResult is error {
+                // Discarded deliberately: the answer is complete and was already delivered.
+            }
+        }
+        return ();
+    }
+
+    private isolated function markCompleted() {
+        lock {
+            self.completed = true;
+        }
+    }
+
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
+        }
     }
 
     // Ends the stream on a failure: marks it done and releases the underlying connection

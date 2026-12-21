@@ -294,6 +294,14 @@ function buildStreamResponse(string promptText) returns http:Response {
                 "\"status\": \"UNAVAILABLE\"}}"
         ]);
     }
+    // The connection drops mid-answer: text arrives, then the stream ends with no chunk
+    // carrying a finish reason.
+    if promptText.startsWith("Stream cut off") {
+        return buildSseResponse([
+            streamChunk([{text: "Half an "}], ()),
+            streamChunk([{text: "answer"}], ())
+        ]);
+    }
     // A prompt rejected by the safety filters: no candidates at all, only the block reason.
     if promptText.startsWith("Stream blocked prompt") {
         return buildRawSseResponse([

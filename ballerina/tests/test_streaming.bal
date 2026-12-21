@@ -268,3 +268,40 @@ function testChatStreamSurfacesMalformedChunk() returns error? {
     }
     test:assertTrue(collected is ai:LlmInvalidResponseError, collected.message());
 }
+
+@test:Config {}
+function testChatStreamFailsWhenCutOffBeforeFinishReason() returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunks =
+        check provider->chatAsStream([{role: ai:USER, content: "Stream cut off now"}]);
+
+    // The text before the drop still arrives; the stream then has to fail, or the truncated
+    // answer would look complete.
+    record {|ai:ChatMessageChunk value;|}|ai:Error? first = chunks.next();
+    if first !is record {|ai:ChatMessageChunk value;|} {
+        test:assertFail("expected the text sent before the connection dropped");
+    }
+    test:assertEquals(first.value.content, "Half an ");
+    ai:ChatMessageChunk[]|ai:Error rest = collectChunks(chunks);
+    if rest !is ai:LlmConnectionError {
+        test:assertFail("a stream that ends with no finish reason should end with an ai:LlmConnectionError");
+    }
+    test:assertTrue(rest.message().includes("ended before the response was complete"), rest.message());
+}
+
+@test:Config {}
+function testGenerateAsStreamFailsWhenCutOffBeforeFinishReason() returns error? {
+    stream<string, ai:Error?> textStream = check provider->generateAsStream(`Stream cut off again`);
+    string answer = "";
+    ai:Error? end = ();
+    while true {
+        record {|string value;|}|ai:Error? next = textStream.next();
+        if next is record {|string value;|} {
+            answer += next.value;
+            continue;
+        }
+        end = next;
+        break;
+    }
+    test:assertEquals(answer, "Half an answer");
+    test:assertTrue(end is ai:LlmConnectionError, "a cut-off text stream should end with an ai:LlmConnectionError");
+}
