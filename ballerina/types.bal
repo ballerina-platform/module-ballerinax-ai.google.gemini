@@ -573,11 +573,24 @@ isolated function mapFinishReason(string? finishReason, boolean sawToolCall) ret
     if finishReason == "MAX_TOKENS" {
         return ai:LENGTH;
     }
-    // Everything else — the safety/policy family ("SAFETY", "RECITATION", "BLOCKLIST",
-    // "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY") and operational reasons such as "OTHER",
-    // "LANGUAGE" and "MALFORMED_FUNCTION_CALL" — means content was withheld or cut short.
-    // `ai:FinishReason` carries only the four OpenAI values, so all of them collapse onto
-    // `content_filter`, the sole member denoting an abnormal stop. The mapping is lossy;
-    // the specific reason is not recoverable from the normalized chunk.
-    return ai:CONTENT_FILTER;
+    if CONTENT_FILTER_FINISH_REASONS.indexOf(finishReason) is int {
+        return ai:CONTENT_FILTER;
+    }
+    // Every other reason, such as "OTHER", "LANGUAGE", "MALFORMED_FUNCTION_CALL" or one added
+    // to Gemini later, has no matching member. The ai module maps those to `OTHER`, so the
+    // final chunk still reaches the caller without claiming a content filter stopped it.
+    return ai:OTHER;
 }
+
+# Gemini finish reasons that mean its safety or policy filters withheld the answer, reported
+# as `ai:CONTENT_FILTER`.
+final readonly & string[] CONTENT_FILTER_FINISH_REASONS = [
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION"
+];

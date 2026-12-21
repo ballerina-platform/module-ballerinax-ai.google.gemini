@@ -294,6 +294,16 @@ function buildStreamResponse(string promptText) returns http:Response {
                 "\"status\": \"UNAVAILABLE\"}}"
         ]);
     }
+    // A finish reason with no matching `ai:FinishReason` member.
+    if promptText.startsWith("Stream malformed call") {
+        return buildSseResponse([streamChunk([{text: "Let me"}], "MALFORMED_FUNCTION_CALL")]);
+    }
+    if promptText.startsWith("Stream unknown reason") {
+        return buildSseResponse([streamChunk([{text: "Done"}], "SOME_FUTURE_REASON")]);
+    }
+    if promptText.startsWith("Stream recitation") {
+        return buildSseResponse([streamChunk([{text: "Once upon"}], "RECITATION")]);
+    }
     // The connection drops mid-answer: text arrives, then the stream ends with no chunk
     // carrying a finish reason.
     if promptText.startsWith("Stream cut off") {

@@ -305,3 +305,22 @@ function testGenerateAsStreamFailsWhenCutOffBeforeFinishReason() returns error? 
     test:assertEquals(answer, "Half an answer");
     test:assertTrue(end is ai:LlmConnectionError, "a cut-off text stream should end with an ai:LlmConnectionError");
 }
+
+@test:Config {}
+function testChatStreamMapsUnmatchedFinishReasonsToOther() returns error? {
+    // A malformed tool call and a reason Gemini may add later have no matching member, so
+    // they map to `other`, not to `content_filter`: no filter stopped these answers.
+    foreach string prompt in ["Stream malformed call now", "Stream unknown reason now"] {
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check provider->chatAsStream([{role: ai:USER, content: prompt}]);
+        ai:ChatMessageChunk[] collected = check collectChunks(chunks);
+        test:assertEquals(collected[collected.length() - 1].finishReason, ai:OTHER, prompt);
+    }
+}
+
+@test:Config {}
+function testChatStreamMapsRecitationToContentFilter() returns error? {
+    stream<ai:ChatMessageChunk, ai:Error?> chunks =
+        check provider->chatAsStream([{role: ai:USER, content: "Stream recitation now"}]);
+    ai:ChatMessageChunk[] collected = check collectChunks(chunks);
+    test:assertEquals(collected[collected.length() - 1].finishReason, ai:CONTENT_FILTER);
+}
