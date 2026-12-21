@@ -195,6 +195,75 @@ public isolated distinct client class ModelProvider {
         return message;
     }
 
+    # Sends a streaming chat request to the Gemini model with the given messages and tools.
+    #
+    # The request body is built by the same `buildGenerateContentRequest` as `chat`, plus
+    # `thinkingConfig.includeThoughts` so reasoning streams into `reasoning`; otherwise
+    # only the method and the `alt=sse` transport differ.
+    #
+    # The client's `timeout` (`ConnectionConfig`, 60s by default) governs a streamed call as
+    # it does any other. A thinking model can spend a long time before emitting its first
+    # chunk, so raise it on the connection configuration if long generations are expected.
+    #
+    # + messages - List of chat messages or a single user message
+    # + tools - Tool definitions to be used for the tool call
+    # + stop - Stop sequence to stop the completion
+    # + return - A stream of assistant message chunks, or an error in-case of failures
+    isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
+            ai:ChatCompletionFunctions[] tools = [], string? stop = ())
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        json|ai:Error inputMessage = convertMessageToJson(messages);
+        GenerateContentRequest|ai:Error request = self.buildGenerateContentRequest(messages, tools, stop);
+        if request is GenerateContentRequest {
+            // Only the streaming chat surfaces reasoning, through `ai:ChatMessageChunk.reasoning`,
+            // so only it asks Gemini to return thought parts. Every supported model thinks, so
+            // the flag is always accepted; without it the model reasons but sends no thoughts.
+            // Merged into any configured thinkingConfig so a configured thinkingLevel is kept.
+            GenerationConfig generationConfig = request.generationConfig ?: {};
+            ThinkingConfig thinkingConfig = generationConfig.thinkingConfig ?: {};
+            thinkingConfig.includeThoughts = true;
+            generationConfig.thinkingConfig = thinkingConfig;
+            request.generationConfig = generationConfig;
+        }
+        // The span stays open while the stream is read, so it is started on a separate strand.
+        // Started on the caller's strand, it would still be that strand's current span when
+        // this method returns, and the caller's later spans would be nested under it.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openChatStream(
+                request is ai:Error ? request : request.cloneReadOnly(),
+                inputMessage is ai:Error ? () : inputMessage.cloneReadOnly(), tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
+
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate
+    // strand. Instrumented exactly as `chat` is: a streamed call is no less a model call, and
+    // leaving it untraced would blank out tokens, prompts and finish reasons for any agent
+    // that streams. The span outlives this method; it is handed to the iterator, which closes
+    // it when the stream ends.
+    private isolated function openChatStream(GenerateContentRequest & readonly|ai:Error request,
+            json & readonly inputMessage, ai:ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        observe:ChatSpan span = observe:createChatSpan(self.modelType);
+        span.addProvider("gemini");
+        if stop is string {
+            span.addStopSequence(stop);
+        }
+        decimal? spanTemperature = self.temperature;
+        if spanTemperature is decimal {
+            span.addTemperature(spanTemperature);
+        }
+        if inputMessage !is () {
+            span.addInputMessages(inputMessage);
+        }
+        if request is ai:Error {
+            span.close(request);
+            return request;
+        }
+        if tools.length() > 0 {
+            span.addTools(tools);
+        }
+        return self.openChunkStream(request, span);
+    }
+
     # Sends a chat request to the model and generates a value that belongs to the type
     # corresponding to the type descriptor argument.
     #
@@ -204,6 +273,67 @@ public isolated distinct client class ModelProvider {
     isolated remote function generate(ai:Prompt prompt, @display {label: "Expected type"} typedesc<anydata> td = <>) returns td|ai:Error = @java:Method {
         'class: "io.ballerina.lib.ai.google.gemini.Generator"
     } external;
+
+    # Sends a streaming chat request to the model using the given prompt and streams back
+    # the generated answer as text fragments.
+    #
+    # Streaming produces text only: structured types have no valid intermediate state, so
+    # use `generate` for structured output. The request is built from the prompt the same
+    # way `generate` builds it — text and image/file content parts via
+    # `generateChatCreationContent` — rather than through `chatAsStream`'s message handling,
+    # so a `generateAsStream` prompt may carry images, PDFs and `ai:FileId` insertions.
+    #
+    # When the model stops before finishing its answer, because of its token limit or its
+    # content filter, the stream ends with an `ai:LlmInvalidGenerationError` after the text
+    # received up to that point.
+    #
+    # + prompt - The prompt to use in the chat request
+    # + return - A stream of text fragments, or an error if generation fails
+    isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        Part[]|ai:Error parts = generateChatCreationContent(prompt);
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, ai:Error?>|ai:Error> opened =
+            start self.openGenerateStream(parts is ai:Error ? parts : parts.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it
+    // on a separate strand.
+    private isolated function openGenerateStream(Part[] & readonly|ai:Error parts)
+            returns stream<string, ai:Error?>|ai:Error {
+        observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
+        span.addProvider("gemini");
+        decimal? spanTemperature = self.temperature;
+        if spanTemperature is decimal {
+            span.addTemperature(spanTemperature);
+        }
+        if parts is ai:Error {
+            span.close(parts);
+            return parts;
+        }
+        Content[] contents = [{role: GEMINI_ROLE_USER, parts}];
+        span.addInputMessages(contents.toJson());
+
+        GenerationConfig generationConfig = {maxOutputTokens: self.maxTokens};
+        decimal? temperature = self.temperature;
+        if temperature is decimal {
+            generationConfig.temperature = temperature;
+        }
+        THINKING_LEVEL? thinkingLevel = self.thinkingLevel;
+        if thinkingLevel is THINKING_LEVEL {
+            generationConfig.thinkingConfig = {thinkingLevel};
+        }
+        GenerateContentRequest request = {contents, generationConfig};
+
+        stream<ai:ChatMessageChunk, ai:Error?>|ai:Error chunks = self.openChunkStream(request, span);
+        if chunks is ai:Error {
+            return chunks;
+        }
+        // `toTextStream` yields the answer text and, when the model stops at its token limit
+        // or its content filter, ends with an `ai:LlmInvalidGenerationError` after the text
+        // received so far, so an incomplete answer is never taken as complete.
+        return ai:toTextStream(chunks);
+    }
 
     # Builds a Gemini `generateContent` request from the normalized `ai` chat messages.
     # System messages are collapsed into a single `systemInstruction`; user, assistant
@@ -271,6 +401,49 @@ public isolated distinct client class ModelProvider {
             request.tools = [{functionDeclarations: convertTools(tools)}];
         }
         return request;
+    }
+
+    # Opens a `:streamGenerateContent?alt=sse` call for `request` and wraps the resulting
+    # SSE stream as normalized `ai:ChatMessageChunk`s. Shared by `chatAsStream` and
+    # `generateAsStream`, which differ only in how `request` and `span` are built.
+    #
+    # The span is closed here if the connection fails; otherwise the returned stream's
+    # iterator closes it when the stream ends, errors, or is closed early by the caller.
+    #
+    # + request - The assembled `:generateContent`-shaped request body
+    # + span - The chat or generate-content span opened by the caller
+    # + return - A stream of normalized chunks, or an `ai:Error` if the call could not be opened
+    private isolated function openChunkStream(GenerateContentRequest request, observe:LlmSpan span)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
+        map<string|string[]> headers = self.authProvider.getHeaders();
+        // `alt=sse` is required. Without it `:streamGenerateContent` returns the chunks as a
+        // single incrementally-written JSON array rather than as Server-Sent Events, and
+        // `getSseEventStream` would have nothing to parse.
+        string path = string `/models/${self.modelType}:streamGenerateContent?alt=sse`;
+        http:Response|error response = self.httpClient->post(path, request, headers);
+        if response is error {
+            ai:Error err = mapHttpError(response);
+            closeSpan(span, err);
+            return err;
+        }
+        // With `http:Response` as the target type the client surfaces 4xx/5xx as an ordinary
+        // response instead of an error, so the status has to be checked here; otherwise a
+        // rejected key or bad request would only surface downstream as an empty SSE stream.
+        if response.statusCode < 200 || response.statusCode >= 300 {
+            ai:Error err = mapStreamErrorResponse(response);
+            closeSpan(span, err);
+            return err;
+        }
+        stream<http:SseEvent, error?>|error sseStream = response.getSseEventStream();
+        if sseStream is error {
+            ai:Error err = error ai:Error("Failed to open the SSE stream from the model", sseStream);
+            closeSpan(span, err);
+            return err;
+        }
+        // Bound to an explicitly typed local before returning: `new (...)` cannot infer the
+        // stream's type parameters when the enclosing function returns a union.
+        stream<ai:ChatMessageChunk, ai:Error?> chunkStream = new (new GeminiChunkIterator(sseStream, span));
+        return chunkStream;
     }
 }
 
@@ -547,4 +720,283 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
     }
     return messages !is ai:ChatUserMessage|ai:ChatSystemMessage ? messages :
         {role: messages.role, content: check getChatMessageStringContent(messages.content), name: messages.name};
+}
+
+# Closes an `observe:LlmSpan`, working around `close` not resolving directly on the
+# `LlmSpan` abstract type when called from outside the `ballerina/ai` package — it is
+# inherited via `*observe:AiSpan;` type inclusion, and that inclusion does not appear to
+# be visible across module boundaries in the pinned `ballerina/ai` build this connector
+# targets. Re-typing the value as `observe:AiSpan` — a plain assignment, since `LlmSpan`
+# is a structural subtype of it — resolves `close` where calling it directly on the
+# `LlmSpan`-typed value does not.
+#
+#
+# The span is closed on a separate strand. Closing a span makes its parent the current span
+# of the strand that closes it, so closing a streamed response's span on the strand that
+# reads the stream would nest that strand's later spans under the call that opened it.
+#
+# + span - The span to close
+# + err - The error that ended the operation, if any
+isolated function closeSpan(observe:LlmSpan span, error? err = ()) {
+    observe:AiSpan aiSpan = span;
+    future<()> closed = start aiSpan.close(err);
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
+    }
+}
+
+# Iterator that converts Gemini's Server-Sent Event stream into a stream of normalized
+# `ai:ChatMessageChunk` values. Each `data:` payload is parsed as a
+# `GenerateContentResponse` — streamed chunks share the non-streaming response shape — and
+# mapped via `toAiChunk`. Blank lines, keep-alive comments and events that carry nothing
+# for the caller (a role-only echo, a usage-only frame) are skipped.
+#
+# Gemini sends no end-of-stream sentinel (there is no OpenAI-style `[DONE]`); the stream
+# simply ends. The chunk carrying a `finishReason` is what marks the answer complete: if the
+# SSE stream ends before one arrives, the connection dropped mid-answer, and the stream ends
+# with an `ai:LlmConnectionError` so that a truncated answer is never taken as complete.
+class GeminiChunkIterator {
+    private stream<http:SseEvent, error?> sseStream;
+    // Cross-chunk state: the running tool-call index. Gemini assigns none of its own, while
+    // the normalized contract keys accumulation by one. See `toAiChunk`.
+    private StreamState streamState = {};
+    // Set once the stream has ended, whether by exhaustion, failure or an explicit `close`.
+    private boolean done = false;
+    // Set once a chunk carrying a finish reason arrives, that is, once the model has
+    // signalled that its answer is complete.
+    private boolean completed = false;
+    // Set once a chunk carrying answer text or a tool call has been handed to the caller.
+    // Reasoning does not count, as `chat` drops thoughts from the assistant message.
+    private boolean answered = false;
+    // The span opened by `chatAsStream`/`generateAsStream`. A streamed call finishes long
+    // after the method that started it has returned, so the span can only be closed from
+    // here.
+    private final observe:LlmSpan span;
+
+    isolated function init(stream<http:SseEvent, error?> sseStream, observe:LlmSpan span) {
+        self.sseStream = sseStream;
+        self.span = span;
+    }
+
+    public isolated function next() returns record {|ai:ChatMessageChunk value;|}|ai:Error? {
+        // A stream that has already failed or ended must not be read again: the underlying
+        // SSE stream is closed by then, and re-entering would report a spurious transport
+        // error in place of the failure the caller was already given.
+        if self.isDone() {
+            return ();
+        }
+        while true {
+            record {|http:SseEvent value;|}|error? event = self.sseStream.next();
+            if event is () {
+                return self.endOfTransport();
+            }
+            if event is error {
+                return self.readFailure(event);
+            }
+            string? data = event.value.data;
+            if data is () {
+                continue;
+            }
+            string trimmedData = data.trim();
+            if trimmedData == "" {
+                continue;
+            }
+            json|error payload = trimmedData.fromJsonString();
+            if payload is error {
+                return self.endWithError(error ai:LlmInvalidResponseError(
+                        "Malformed chunk received from the model stream", payload));
+            }
+            // Gemini can report a failure mid-stream as an `{"error": {...}}` frame on a
+            // stream whose status line was already 2xx. Every field of
+            // `GenerateContentResponse` is optional, so such a frame converts cleanly into
+            // an empty response — it has to be recognized before conversion, or the answer
+            // is silently truncated and reported as a normal completion.
+            string errorDetail = describeGeminiError(payload);
+            if errorDetail.length() > 0 {
+                return self.endWithError(error ai:LlmError(
+                        string `Gemini API streaming request failed: ${errorDetail}`));
+            }
+            GenerateContentResponse|error wireChunk = payload.cloneWithType();
+            if wireChunk is error {
+                return self.endWithError(error ai:LlmInvalidResponseError(
+                        "Invalid chunk received from the model stream", wireChunk));
+            }
+            // A chunk with no candidates carries no generation. Gemini uses that shape to
+            // report a prompt its safety filters rejected, which `chat` raises as an error
+            // rather than passing off as an empty turn; the streamed path must agree, or a
+            // blocked prompt looks like the model simply had nothing to say.
+            Candidate[]? candidates = wireChunk.candidates;
+            if candidates is () || candidates.length() == 0 {
+                PromptFeedback? feedback = wireChunk.promptFeedback;
+                if feedback is PromptFeedback && feedback.blockReason is string {
+                    return self.endWithError(error ai:LlmInvalidResponseError(
+                            buildEmptyCandidatesMessage(wireChunk)));
+                }
+                // Otherwise it is an interstitial frame with nothing in it; emitting an
+                // empty chunk would only make the consumer filter it back out.
+                continue;
+            }
+            Candidate candidate = candidates[0];
+            string? finishReason = candidate.finishReason;
+            if finishReason is string && finishReason.length() > 0 {
+                self.markCompleted();
+            }
+            self.recordChunkTelemetry(wireChunk, candidate);
+            [ai:ChatMessageChunk, StreamState] [chunk, nextState] =
+                toAiChunk(wireChunk, candidate, self.currentState());
+            self.advanceState(nextState);
+            if chunk.content is string || chunk.toolCalls is ai:ToolCallChunk[] {
+                self.markAnswered();
+            }
+            // An answer that finishes with neither text nor a tool call is not a valid
+            // assistant turn, and `chat` and `generate` reject the same response. Ending the
+            // stream with a finish-only chunk would leave the caller to assemble an empty
+            // message that fails later, far from the cause.
+            if chunk.finishReason is ai:FinishReason && !self.isAnswered() {
+                return self.endWithError(error ai:LlmInvalidResponseError(
+                        buildUnusableCandidateMessage(candidate, wireChunk)));
+            }
+            // A chunk carrying no content, reasoning, tool calls or finish reason is a pure
+            // echo (e.g. a role-only frame) and has nothing for the caller.
+            if chunk.content is () && chunk.reasoning is () && chunk.toolCalls is () && chunk.finishReason is () {
+                continue;
+            }
+            return {value: chunk};
+        }
+    }
+
+    public isolated function close() returns ai:Error? {
+        // Already released on the failure path; closing a second time is not an error to
+        // report back to the caller, who is closing exactly as the contract asks.
+        if self.markDone() {
+            return ();
+        }
+        closeSpan(self.span);
+        error? result = self.sseStream.close();
+        if result is error {
+            return error ai:Error("Error while closing the model stream", result);
+        }
+        return ();
+    }
+
+    // The SSE stream ended. That is a clean finish only once the model has signalled the end
+    // of its answer; otherwise the connection dropped mid-answer and what arrived is truncated.
+    private isolated function endOfTransport() returns ai:Error? {
+        if !self.isCompleted() {
+            return self.endWithError(error ai:LlmConnectionError(
+                    "Model stream ended before the response was complete"));
+        }
+        if !self.markDone() {
+            closeSpan(self.span);
+        }
+        return ();
+    }
+
+    // A read failure after the model signalled completion loses nothing the caller needs, so
+    // it is logged and the stream ends normally; before that point it fails the stream.
+    private isolated function readFailure(error cause) returns ai:Error? {
+        ai:Error err = error ai:LlmConnectionError("Error while reading the model stream", cause);
+        if !self.isCompleted() {
+            return self.endWithError(err);
+        }
+        log:printWarn("Failed to read the end of a completed model stream", err);
+        if !self.markDone() {
+            closeSpan(self.span);
+            error? closeResult = self.sseStream.close();
+            if closeResult is error {
+                // Discarded deliberately: the answer is complete and was already delivered.
+            }
+        }
+        return ();
+    }
+
+    private isolated function markCompleted() {
+        lock {
+            self.completed = true;
+        }
+    }
+
+    private isolated function isCompleted() returns boolean {
+        lock {
+            return self.completed;
+        }
+    }
+
+    private isolated function markAnswered() {
+        lock {
+            self.answered = true;
+        }
+    }
+
+    private isolated function isAnswered() returns boolean {
+        lock {
+            return self.answered;
+        }
+    }
+
+    // Ends the stream on a failure: marks it done and releases the underlying connection
+    // before handing the error back. Without this the SSE stream — and the socket behind
+    // it — stays open for the lifetime of the client, since a caller that receives an error
+    // from `next()` has no reason to also call `close()`.
+    private isolated function endWithError(ai:Error err) returns ai:Error {
+        if !self.markDone() {
+            closeSpan(self.span, err);
+            // Nothing useful can be done with a failure to close a stream that has already
+            // failed; the error the caller is being handed is the one that matters.
+            error? closeResult = self.sseStream.close();
+            if closeResult is error {
+                // Discarded deliberately - see above.
+            }
+        }
+        return err;
+    }
+
+    // Records what a chunk reveals about the completed call. Only the chunk carrying a
+    // finish reason is worth recording: Gemini repeats a cumulative `usageMetadata` on
+    // every chunk, so the figures are complete only there, and recording each one would
+    // overwrite the span's counts many times over.
+    //
+    // Answer text is deliberately not accumulated onto the span: buffering the whole
+    // response to record it would defeat the point of streaming it.
+    private isolated function recordChunkTelemetry(GenerateContentResponse wireChunk, Candidate candidate) {
+        string? finishReason = candidate.finishReason;
+        if finishReason is () {
+            return;
+        }
+        recordResponseTelemetry(self.span, wireChunk);
+        self.span.addFinishReason(finishReason);
+        self.span.addOutputType(observe:TEXT);
+    }
+
+    private isolated function isDone() returns boolean {
+        lock {
+            return self.done;
+        }
+    }
+
+    // Marks the stream done, returning whether it was already marked before this call.
+    private isolated function markDone() returns boolean {
+        lock {
+            boolean wasDone = self.done;
+            self.done = true;
+            return wasDone;
+        }
+    }
+
+    // Cross-chunk state is read and advanced through these two accessors so the mutation
+    // stays lock-guarded, as an isolated method requires. Both clone across the lock
+    // boundary: the record is mutable, so handing out or storing a live reference would
+    // leak access to it from outside the lock.
+    private isolated function currentState() returns StreamState {
+        lock {
+            return self.streamState.clone();
+        }
+    }
+
+    private isolated function advanceState(StreamState next) {
+        lock {
+            self.streamState = next.clone();
+        }
+    }
 }
