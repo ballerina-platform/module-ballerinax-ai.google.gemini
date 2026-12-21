@@ -324,3 +324,37 @@ function testChatStreamMapsRecitationToContentFilter() returns error? {
     ai:ChatMessageChunk[] collected = check collectChunks(chunks);
     test:assertEquals(collected[collected.length() - 1].finishReason, ai:CONTENT_FILTER);
 }
+
+// Reads a text stream to its end, returning the text and the value it ended with.
+function drainText(stream<string, ai:Error?> textStream) returns [string, ai:Error?] {
+    string text = "";
+    while true {
+        record {|string value;|}|ai:Error? next = textStream.next();
+        if next is record {|string value;|} {
+            text += next.value;
+            continue;
+        }
+        return [text, next];
+    }
+}
+
+@test:Config {}
+function testGenerateAsStreamFailsWhenTruncatedByTokenLimit() returns error? {
+    stream<string, ai:Error?> textStream = check provider->generateAsStream(`Stream truncated text`);
+    [string, ai:Error?] [text, end] = drainText(textStream);
+
+    // The text before the cut arrives, then the stream must say the answer is incomplete.
+    test:assertEquals(text, "Half a sen");
+    test:assertTrue(end is ai:LlmInvalidGenerationError,
+            "a text stream cut by the token limit should end with an ai:LlmInvalidGenerationError");
+}
+
+@test:Config {}
+function testGenerateAsStreamFailsWhenStoppedByContentFilter() returns error? {
+    stream<string, ai:Error?> textStream = check provider->generateAsStream(`Stream recitation text`);
+    [string, ai:Error?] [text, end] = drainText(textStream);
+
+    test:assertEquals(text, "Once upon");
+    test:assertTrue(end is ai:LlmInvalidGenerationError,
+            "a text stream stopped by the content filter should end with an ai:LlmInvalidGenerationError");
+}

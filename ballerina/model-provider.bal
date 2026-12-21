@@ -269,6 +269,10 @@ public isolated distinct client class ModelProvider {
     # `generateChatCreationContent` — rather than through `chatAsStream`'s message handling,
     # so a `generateAsStream` prompt may carry images, PDFs and `ai:FileId` insertions.
     #
+    # When the model stops before finishing its answer, because of its token limit or its
+    # content filter, the stream ends with an `ai:LlmInvalidGenerationError` after the text
+    # received up to that point.
+    #
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
     isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
@@ -302,7 +306,10 @@ public isolated distinct client class ModelProvider {
         if chunks is ai:Error {
             return chunks;
         }
-        return new stream<string, ai:Error?>(new ChunkTextIterator(chunks));
+        // `toTextStream` yields the answer text and, when the model stops at its token limit
+        // or its content filter, ends with an `ai:LlmInvalidGenerationError` after the text
+        // received so far, so an incomplete answer is never taken as complete.
+        return ai:toTextStream(chunks);
     }
 
     # Builds a Gemini `generateContent` request from the normalized `ai` chat messages.
@@ -933,36 +940,5 @@ class GeminiChunkIterator {
         lock {
             self.streamState = next.clone();
         }
-    }
-}
-
-# Projects a normalized `ai:ChatMessageChunk` stream onto its text content, yielding each
-# non-empty `content` fragment and skipping tool-call, reasoning and finish-only chunks.
-# Backs `generateAsStream`.
-class ChunkTextIterator {
-    private stream<ai:ChatMessageChunk, ai:Error?> chunks;
-
-    isolated function init(stream<ai:ChatMessageChunk, ai:Error?> chunks) {
-        self.chunks = chunks;
-    }
-
-    public isolated function next() returns record {|string value;|}|ai:Error? {
-        while true {
-            record {|ai:ChatMessageChunk value;|}|ai:Error? next = self.chunks.next();
-            if next is () {
-                return ();
-            }
-            if next is ai:Error {
-                return next;
-            }
-            string? content = next.value.content;
-            if content is string && content.length() > 0 {
-                return {value: content};
-            }
-        }
-    }
-
-    public isolated function close() returns ai:Error? {
-        return self.chunks.close();
     }
 }
