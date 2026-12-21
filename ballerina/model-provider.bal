@@ -212,10 +212,36 @@ public isolated distinct client class ModelProvider {
     isolated remote function chatAsStream(ai:ChatMessage[]|ai:ChatUserMessage messages,
             ai:ChatCompletionFunctions[] tools = [], string? stop = ())
             returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
-        // Instrumented exactly as `chat` is: a streamed call is no less a model call, and
-        // leaving it untraced would blank out tokens, prompts and finish reasons for any
-        // agent that streams. The span outlives this method — it is handed to the iterator,
-        // which closes it when the stream ends.
+        json|ai:Error inputMessage = convertMessageToJson(messages);
+        GenerateContentRequest|ai:Error request = self.buildGenerateContentRequest(messages, tools, stop);
+        if request is GenerateContentRequest {
+            // Only the streaming chat surfaces reasoning, through `ai:ChatMessageChunk.reasoning`,
+            // so only it asks Gemini to return thought parts. Every supported model thinks, so
+            // the flag is always accepted; without it the model reasons but sends no thoughts.
+            // Merged into any configured thinkingConfig so a configured thinkingLevel is kept.
+            GenerationConfig generationConfig = request.generationConfig ?: {};
+            ThinkingConfig thinkingConfig = generationConfig.thinkingConfig ?: {};
+            thinkingConfig.includeThoughts = true;
+            generationConfig.thinkingConfig = thinkingConfig;
+            request.generationConfig = generationConfig;
+        }
+        // The span stays open while the stream is read, so it is started on a separate strand.
+        // Started on the caller's strand, it would still be that strand's current span when
+        // this method returns, and the caller's later spans would be nested under it.
+        future<stream<ai:ChatMessageChunk, ai:Error?>|ai:Error> opened = start self.openChatStream(
+                request is ai:Error ? request : request.cloneReadOnly(),
+                inputMessage is ai:Error ? () : inputMessage.cloneReadOnly(), tools.cloneReadOnly(), stop);
+        return wait opened;
+    }
+
+    // Starts the chat span and opens the chat stream; `chatAsStream` runs it on a separate
+    // strand. Instrumented exactly as `chat` is: a streamed call is no less a model call, and
+    // leaving it untraced would blank out tokens, prompts and finish reasons for any agent
+    // that streams. The span outlives this method; it is handed to the iterator, which closes
+    // it when the stream ends.
+    private isolated function openChatStream(GenerateContentRequest & readonly|ai:Error request,
+            json & readonly inputMessage, ai:ChatCompletionFunctions[] & readonly tools, string? stop)
+            returns stream<ai:ChatMessageChunk, ai:Error?>|ai:Error {
         observe:ChatSpan span = observe:createChatSpan(self.modelType);
         span.addProvider("gemini");
         if stop is string {
@@ -225,25 +251,13 @@ public isolated distinct client class ModelProvider {
         if spanTemperature is decimal {
             span.addTemperature(spanTemperature);
         }
-        json|ai:Error inputMessage = convertMessageToJson(messages);
-        if inputMessage is json {
+        if inputMessage !is () {
             span.addInputMessages(inputMessage);
         }
-
-        GenerateContentRequest|ai:Error request = self.buildGenerateContentRequest(messages, tools, stop);
         if request is ai:Error {
             span.close(request);
             return request;
         }
-        // Only the streaming chat surfaces reasoning, through `ai:ChatMessageChunk.reasoning`,
-        // so only it asks Gemini to return thought parts. Every supported model thinks, so
-        // the flag is always accepted; without it the model reasons but sends no thoughts.
-        // Merged into any configured thinkingConfig so a configured thinkingLevel is kept.
-        GenerationConfig generationConfig = request.generationConfig ?: {};
-        ThinkingConfig thinkingConfig = generationConfig.thinkingConfig ?: {};
-        thinkingConfig.includeThoughts = true;
-        generationConfig.thinkingConfig = thinkingConfig;
-        request.generationConfig = generationConfig;
         if tools.length() > 0 {
             span.addTools(tools);
         }
@@ -276,14 +290,23 @@ public isolated distinct client class ModelProvider {
     # + prompt - The prompt to use in the chat request
     # + return - A stream of text fragments, or an error if generation fails
     isolated remote function generateAsStream(ai:Prompt prompt) returns stream<string, ai:Error?>|ai:Error {
+        Part[]|ai:Error parts = generateChatCreationContent(prompt);
+        // Started on a separate strand for the same reason as `chatAsStream`.
+        future<stream<string, ai:Error?>|ai:Error> opened =
+            start self.openGenerateStream(parts is ai:Error ? parts : parts.cloneReadOnly());
+        return wait opened;
+    }
+
+    // Starts the generate-content span and opens the text stream; `generateAsStream` runs it
+    // on a separate strand.
+    private isolated function openGenerateStream(Part[] & readonly|ai:Error parts)
+            returns stream<string, ai:Error?>|ai:Error {
         observe:GenerateContentSpan span = observe:createGenerateContentSpan(self.modelType);
         span.addProvider("gemini");
         decimal? spanTemperature = self.temperature;
         if spanTemperature is decimal {
             span.addTemperature(spanTemperature);
         }
-
-        Part[]|ai:Error parts = generateChatCreationContent(prompt);
         if parts is ai:Error {
             span.close(parts);
             return parts;
@@ -707,11 +730,20 @@ isolated function convertMessageToJson(ai:ChatMessage[]|ai:ChatMessage messages)
 # is a structural subtype of it — resolves `close` where calling it directly on the
 # `LlmSpan`-typed value does not.
 #
+#
+# The span is closed on a separate strand. Closing a span makes its parent the current span
+# of the strand that closes it, so closing a streamed response's span on the strand that
+# reads the stream would nest that strand's later spans under the call that opened it.
+#
 # + span - The span to close
 # + err - The error that ended the operation, if any
 isolated function closeSpan(observe:LlmSpan span, error? err = ()) {
     observe:AiSpan aiSpan = span;
-    aiSpan.close(err);
+    future<()> closed = start aiSpan.close(err);
+    error? result = wait closed;
+    if result is error {
+        log:printError("Failed to close the span of a streaming response", result);
+    }
 }
 
 # Iterator that converts Gemini's Server-Sent Event stream into a stream of normalized
