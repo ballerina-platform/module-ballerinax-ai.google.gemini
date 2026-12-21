@@ -298,6 +298,23 @@ function buildStreamResponse(string promptText) returns http:Response {
     if promptText.startsWith("Stream malformed call") {
         return buildSseResponse([streamChunk([{text: "Let me"}], "MALFORMED_FUNCTION_CALL")]);
     }
+    // Answers that finish with neither text nor a tool call, which `chat` rejects.
+    if promptText.startsWith("Stream empty malformed call") {
+        return buildSseResponse([
+            {
+                responseId: STREAM_RESPONSE_ID,
+                modelVersion: STREAM_MODEL_VERSION,
+                candidates: [{content: {role: "model"}, finishReason: "MALFORMED_FUNCTION_CALL", index: 0}],
+                usageMetadata: STREAM_USAGE
+            }
+        ]);
+    }
+    if promptText.startsWith("Stream only thoughts") {
+        return buildSseResponse([
+            streamChunk([{text: "weighing options", thought: true}], ()),
+            streamChunk([{text: ""}], "STOP")
+        ]);
+    }
     if promptText.startsWith("Stream unknown reason") {
         return buildSseResponse([streamChunk([{text: "Done"}], "SOME_FUTURE_REASON")]);
     }

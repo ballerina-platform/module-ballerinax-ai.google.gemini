@@ -766,6 +766,9 @@ class GeminiChunkIterator {
     // Set once a chunk carrying a finish reason arrives, that is, once the model has
     // signalled that its answer is complete.
     private boolean completed = false;
+    // Set once a chunk carrying answer text or a tool call has been handed to the caller.
+    // Reasoning does not count, as `chat` drops thoughts from the assistant message.
+    private boolean answered = false;
     // The span opened by `chatAsStream`/`generateAsStream`. A streamed call finishes long
     // after the method that started it has returned, so the span can only be closed from
     // here.
@@ -843,6 +846,17 @@ class GeminiChunkIterator {
             [ai:ChatMessageChunk, StreamState] [chunk, nextState] =
                 toAiChunk(wireChunk, candidate, self.currentState());
             self.advanceState(nextState);
+            if chunk.content is string || chunk.toolCalls is ai:ToolCallChunk[] {
+                self.markAnswered();
+            }
+            // An answer that finishes with neither text nor a tool call is not a valid
+            // assistant turn, and `chat` and `generate` reject the same response. Ending the
+            // stream with a finish-only chunk would leave the caller to assemble an empty
+            // message that fails later, far from the cause.
+            if chunk.finishReason is ai:FinishReason && !self.isAnswered() {
+                return self.endWithError(error ai:LlmInvalidResponseError(
+                        buildUnusableCandidateMessage(candidate, wireChunk)));
+            }
             // A chunk carrying no content, reasoning, tool calls or finish reason is a pure
             // echo (e.g. a role-only frame) and has nothing for the caller.
             if chunk.content is () && chunk.reasoning is () && chunk.toolCalls is () && chunk.finishReason is () {
@@ -906,6 +920,18 @@ class GeminiChunkIterator {
     private isolated function isCompleted() returns boolean {
         lock {
             return self.completed;
+        }
+    }
+
+    private isolated function markAnswered() {
+        lock {
+            self.answered = true;
+        }
+    }
+
+    private isolated function isAnswered() returns boolean {
+        lock {
+            return self.answered;
         }
     }
 

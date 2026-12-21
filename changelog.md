@@ -30,7 +30,8 @@ This file documents all significant changes made to the Ballerina `ai.google.gem
     Gemini 3 models.
   - A stream that ends before Gemini signals the end of its answer ends with an
     `ai:LlmConnectionError`. An error Gemini reports mid-stream, a blocked prompt and an
-    unparseable frame end the stream with an `ai:Error`.
+    unparseable frame end the stream with an `ai:Error`. An answer that finishes with no text
+    and no tool call ends the stream with an `ai:LlmInvalidResponseError`, as `chat` fails.
   - Streamed calls are traced like `chat` and `generate`. The span is opened and closed on a
     separate strand, so the caller's current span does not change.
 

@@ -108,6 +108,7 @@ A stream ends with an `ai:Error` when the answer is incomplete:
 
 - If the connection drops before Gemini signals the end of its answer, both streams end with an `ai:LlmConnectionError`.
 - If the model stops at its token limit or its content filter, `generateAsStream` ends with an `ai:LlmInvalidGenerationError` after the text received so far. `chatAsStream` reports these through the `length` and `content_filter` finish reasons instead.
+- If the answer finishes with no text and no tool call (for example a malformed tool call, or thoughts only), both streams end with an `ai:LlmInvalidResponseError`, as `chat` and `generate` fail for the same response.
 
 A stream holds its HTTP connection until it is read to the end or closed. Call `close()` on a stream you stop reading early.
 

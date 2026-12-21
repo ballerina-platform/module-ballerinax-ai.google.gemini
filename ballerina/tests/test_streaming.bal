@@ -174,13 +174,48 @@ function testChatStreamMapsTruncationToLength() returns error? {
 function testChatStreamMapsSafetyStopToContentFilter() returns error? {
     stream<ai:ChatMessageChunk, ai:Error?> chunks =
         check provider->chatAsStream([{role: ai:USER, content: "Stream filtered output"}]);
-    ai:ChatMessageChunk[] collected = check collectChunks(chunks);
+    ai:ChatMessageChunk[]|ai:Error collected = collectChunks(chunks);
 
-    // Gemini omits `parts` altogether on this chunk. It still has to arrive: dropping it as
-    // unparseable would strand the consumer with a stream that ended on no finish reason.
-    test:assertEquals(collected.length(), 1, "a parts-less terminal chunk must still surface");
-    test:assertEquals(collected[0].finishReason, ai:CONTENT_FILTER);
-    test:assertEquals(collected[0].content, ());
+    // Gemini omits `parts` altogether on this chunk. It must still be parsed, not dropped:
+    // the safety block is what the error has to name. With no answer before it, the stream
+    // fails as `chat` does for the same response.
+    if collected !is ai:LlmInvalidResponseError {
+        test:assertFail("a stream blocked before any answer should end with an ai:LlmInvalidResponseError");
+    }
+    test:assertTrue(collected.message().includes("finishReason: SAFETY"), collected.message());
+}
+
+@test:Config {}
+function testChatStreamFailsWhenAnswerHasNoTextOrToolCall() returns error? {
+    // A malformed call with no parts, and an answer of thoughts only: `chat` rejects both,
+    // so the stream must not end as if an answer had been given.
+    map<string> expected = {
+        "Stream empty malformed call now": "finishReason: MALFORMED_FUNCTION_CALL",
+        "Stream only thoughts now": "no usable content"
+    };
+    foreach [string, string] [prompt, detail] in expected.entries() {
+        stream<ai:ChatMessageChunk, ai:Error?> chunks = check provider->chatAsStream([{role: ai:USER, content: prompt}]);
+        ai:ChatMessageChunk[]|ai:Error collected = collectChunks(chunks);
+        if collected !is ai:LlmInvalidResponseError {
+            test:assertFail(string `${prompt}: expected an ai:LlmInvalidResponseError`);
+        }
+        test:assertTrue(collected.message().includes(detail), collected.message());
+        // The stream ended on the error, so reading on gives nothing and closing is fine.
+        test:assertEquals(chunks.next(), ());
+        check chunks.close();
+    }
+}
+
+@test:Config {}
+function testGenerateAsStreamFailsWhenAnswerHasNoText() returns error? {
+    stream<string, ai:Error?> textStream = check provider->generateAsStream(`Stream empty malformed call text`);
+    [string, ai:Error?] [text, end] = drainText(textStream);
+
+    test:assertEquals(text, "");
+    if end !is ai:LlmInvalidResponseError {
+        test:assertFail("a text stream with no text should end with an ai:LlmInvalidResponseError");
+    }
+    test:assertTrue(end.message().includes("finishReason: MALFORMED_FUNCTION_CALL"), end.message());
 }
 
 @test:Config {}
