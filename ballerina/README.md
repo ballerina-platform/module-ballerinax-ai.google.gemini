@@ -18,7 +18,7 @@ The `ai.google.gemini` connector plugs Gemini into the [`ai`](https://central.ba
 
 - **`chat` accepts text only.** Images, PDFs, and other documents are supported through `generate` (see [Multimodal input](#multimodal-input)); passing a non-text `ai:Document` to `chat` returns an error.
 - **`generateAsStream` streams text only.** Structured types have no valid intermediate state, so `generateAsStream` always yields `string` fragments — use `generate` for structured output. Its prompt is built the same way `generate`'s is, so it may carry images, PDFs, and `ai:FileId` insertions, same as `generate`.
-- **Streamed finish reasons are lossy.** `ai:FinishReason` carries only the four OpenAI values, so Gemini's safety and operational reasons (`SAFETY`, `RECITATION`, `PROHIBITED_CONTENT`, `MALFORMED_FUNCTION_CALL`, and the rest) all normalize to `content_filter`. The specific reason is not recoverable from the normalized chunk.
+- **Streamed finish reasons are normalized.** Gemini's `STOP` maps to `stop`, or to `tool_calls` when the answer contains tool calls, and `MAX_TOKENS` maps to `length`. Its safety and policy reasons (`SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and the image variants) map to `content_filter`, and every other reason, such as `MALFORMED_FUNCTION_CALL`, maps to `other`. The specific Gemini reason is not recoverable from the normalized chunk.
 - **Gemini Developer API only.** Vertex AI endpoints (`{location}-aiplatform.googleapis.com`, OAuth bearer credentials, `publishers/google/models/...` paths) are not supported.
 - **Document URLs are fetched by the connector.** Gemini cannot fetch arbitrary web URLs, so an `ai:Url` in a prompt is downloaded locally and sent inline. Only `http` and `https` are accepted, including on every redirect hop. No restriction is placed on the destination host: a URL that resolves to a loopback, private, link-local, or other internal address (including cloud metadata endpoints) is fetched the same as any public one. Applications that accept document URLs from untrusted end users are responsible for validating or restricting those URLs before passing them to this connector, or for enforcing an egress policy at the network layer.
 
@@ -103,6 +103,13 @@ public function main() returns error? {
 ```
 
 > **Note:** a query expression such as the one above reports a failed stream by propagating the error's *cause* rather than the `ai:Error` itself. Iterate with `next()`, as in the `chatAsStream` example, when the error type matters.
+
+A stream ends with an `ai:Error` when the answer is incomplete:
+
+- If the connection drops before Gemini signals the end of its answer, both streams end with an `ai:LlmConnectionError`.
+- If the model stops at its token limit or its content filter, `generateAsStream` ends with an `ai:LlmInvalidGenerationError` after the text received so far. `chatAsStream` reports these through the `length` and `content_filter` finish reasons instead.
+
+A stream holds its HTTP connection until it is read to the end or closed. Call `close()` on a stream you stop reading early.
 
 ### Using the Embedding Provider
 
